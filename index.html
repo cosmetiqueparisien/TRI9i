@@ -31,7 +31,7 @@ const GITHUB_FILE = "data.json"; // fichier li yetsejel fih ga3 les commandes + 
 const GITHUB_BRANCH = "main";
 // HNA DIR TOKEN TA3EK - Token fine-grained, ghir repo TRI9i, permission Contents : Read and write
 // Matab3at token l hata wahed, badlou ghir nta f GitHub.
-const GITHUB_TOKEN = "github_pat_" + "11B377JCY0UyfIQWx7aSiZ_aE4TUNRuNbaapX0jiyJ3osyT3OyoSptaP2ot9JSuYAT4QIEK6AQCcmqGAFA"; // <<< HNA DIR TOKEN TA3EK - BADAL GHI TON_TOKEN_ICI >>>
+const GITHUB_TOKEN = "github_pat_" + "11B377JCY0UyfIQWx7aSiZ_aE4TUNRuNbaap-X0jiyJ3osyT3OyoSptaP2ot9JSuYAT4QIEK6A-QCcmqGAFA"; // <<< HNA DIR TOKEN TA3EK - BADAL GHI TON_TOKEN_ICI >>>
 // ===== FIN CONFIG =====
 
 let DB = {orders:[], users:[]};
@@ -46,6 +46,7 @@ function showServiceBanner(){
 let currentUser = null;
 try{ currentUser = JSON.parse(localStorage.getItem('tri9i_session')||'null'); }catch(e){ currentUser=null; }
 let view='home'; let currentCode=null; let loading=false;
+let chatTimer=null; let lastSHA=null; let sending=false;
 
 function saveSession(){ try{ if(currentUser) localStorage.setItem('tri9i_session', JSON.stringify(currentUser)); else localStorage.removeItem('tri9i_session'); }catch(e){} }
 function normCode(c){ return (c||'').toUpperCase().replace(/[^A-Z0-9]/g,'').replace(/^TRI/,'TRI-'); }
@@ -60,6 +61,7 @@ async function ghGet(){
   // content base64 peut avoir des sauts de ligne
   const txt = atob(j.content.replace(/\n/g,''));
   const data = JSON.parse(decodeURIComponent(escape(txt)));
+  lastSHA = j.sha;
   return {sha:j.sha, data};
 }
 async function ghPut(data, sha){
@@ -104,23 +106,31 @@ function tryOffline(){
   view='home'; render();
 }
 async function saveDB(){
-  saveLocal(); // toujours sauvegarder en local d'abord, pour ne jamais perdre
+  saveLocal();
+  if(sending) return;
+  sending = true;
   try{
-    const res = await ghGet();
-    await ghPut(DB, res.sha);
-    OFFLINE_MODE = false;
+    // Utiliser SHA caché pour aller plus vite, sinon récupérer
+    let sha = lastSHA;
+    if(!sha){ const r = await ghGet(); sha = r.sha; }
+    try{
+      await ghPut(DB, sha);
+      OFFLINE_MODE = false;
+    }catch(e){
+      // SHA peut être vieux si l'autre téléphone a écrit entre temps -> réessayer avec SHA frais
+      const r2 = await ghGet();
+      await ghPut(DB, r2.sha);
+      OFFLINE_MODE = false;
+    }
   }catch(e){
     OFFLINE_MODE = true;
-    // On ne bloque pas : on garde en local et on affichera "Service indisponible - Mode local"
-    // L'utilisateur peut réessayer plus tard, les données ne sont pas perdues
     console.log('GitHub save failed, kept locally', e);
-    // On ne throw pas pour ne pas bloquer le livreur, sauf si c'est la création de compte
-    // Pour les actions critiques, on laisse continuer en local
   }
+  sending = false;
 }
 async function refreshDB(){ try{ const r = await ghGet(); if(r.data && r.data.orders) DB = r.data; }catch(e){} }
 
-function go(v){ view=v; render(); setTimeout(()=>{ if(OFFLINE_MODE){ const app=document.getElementById('app'); if(app && !document.getElementById('service-banner')){ const d=document.createElement('div'); d.id='service-banner'; d.innerHTML='<div style="background:#FEE2E2;border:2px solid #DC2626;border-radius:12px;padding:12px;margin-bottom:12px"><b>Service indisponible - Mode local</b><br><span style="font-size:13px">GitHub ma jawbch, commandes f téléphone. Dir Réessayer.</span></div>'; app.prepend(d); } } },50); }
+function go(v){ if(chatTimer) clearInterval(chatTimer); view=v; render(); setTimeout(()=>{ if(OFFLINE_MODE){ const app=document.getElementById('app'); if(app && !document.getElementById('service-banner')){ const d=document.createElement('div'); d.id='service-banner'; d.innerHTML='<div style="background:#FEE2E2;border:2px solid #DC2626;border-radius:12px;padding:12px;margin-bottom:12px"><b>Service indisponible - Mode local</b><br><span style="font-size:13px">GitHub ma jawbch, commandes f téléphone. Dir Réessayer.</span></div>'; app.prepend(d); } } },50); }
 async function init(){
   showLoading('Connexion l GitHub...');
   const ok = await loadDB();
@@ -235,7 +245,26 @@ async function setStatus(code, st){
   renderLivreur();
 }
 async function openChat(code){ currentCode=code; view='chatLivreur'; await refreshDB(); renderChat(); }
+function startPolling(){
+  if(chatTimer) clearInterval(chatTimer);
+  chatTimer = setInterval(async ()=>{
+    if(view!=='chatLivreur' && view!=='clientOrder') { clearInterval(chatTimer); return; }
+    try{
+      const r = await ghGet();
+      if(r.data && r.data.orders){
+        const before = JSON.stringify(DB.orders.find(o=>o.code===currentCode)?.messages||[]);
+        DB = r.data;
+        const after = JSON.stringify(DB.orders.find(o=>o.code===currentCode)?.messages||[]);
+        if(before!==after){
+          if(view==='chatLivreur') renderChat();
+          else renderClient();
+        }
+      }
+    }catch(e){}
+  }, 4000);
+}
 function renderChat(){
+  startPolling();
   let o = DB.orders.find(o=>o.code===currentCode); if(!o){ go('livreur'); return; }
   let el=document.getElementById('app');
   el.innerHTML = `<div class="card"><button class="btn-white" onclick="go('livreur')">← Mes commandes</button><h2>${o.clientName} • ${o.code}</h2><p>${o.commune} • ${o.amount} DA • ${o.clientPhone}</p><span class="pill ${o.status==='Livrée'?'pill-green':'pill-orange'}">${o.status}</span><div style="margin:14px 0">${o.messages.map(m=>`<div class="msg ${m.from==='livreur'?'me':m.from==='client'?'other':''}" style="${m.from==='system'?'background:#FFEDD5;text-align:center;max-width:100%':''}">${m.text}<br><span style="font-size:11px;opacity:.8">${m.time||''}</span></div>`).join('')}</div>
@@ -244,17 +273,19 @@ function renderChat(){
   <input id="txt" placeholder="Écrire un message..."><button class="btn-orange" onclick="sendMsg('livreur')">Envoyer</button><button class="btn-dark" onclick="sendVoice('livreur')">🎤 Message vocal</button></div>`;
 }
 async function quick(t){
-  await refreshDB();
   let o=DB.orders.find(o=>o.code===currentCode); o.messages.push({from:'livreur', text:t, time:new Date().toLocaleTimeString()});
-  try{ await saveDB(); }catch(e){ alert(e.message); }
   renderChat();
+  saveDB().catch(()=>{});
 }
 async function sendMsg(from){
   let v=document.getElementById('txt').value.trim(); if(!v) return;
-  await refreshDB();
-  let o=DB.orders.find(o=>o.code===currentCode); o.messages.push({from, text:v, time:new Date().toLocaleTimeString()});
-  try{ await saveDB(); }catch(e){ alert(e.message); return; }
+  // AFFICHAGE INSTANTANÉ : on montre le message tout de suite, sans attendre GitHub
+  let o=DB.orders.find(o=>o.code===currentCode); if(!o) return;
+  o.messages.push({from, text:v, time:new Date().toLocaleTimeString()});
+  document.getElementById('txt').value='';
   if(view==='chatLivreur') renderChat(); else renderClient();
+  // Sauvegarde en fond, sans bloquer
+  saveDB().catch(()=>{});
 }
 async function sendVoice(from){
   await refreshDB();
@@ -281,6 +312,7 @@ async function openClient(){
   currentCode=o.code; view='clientOrder'; renderClient();
 }
 function renderClient(){
+  startPolling();
   let o=DB.orders.find(o=>o.code===currentCode); if(!o){ go('home'); return; }
   let driving = o.status==='En conduite';
   let el=document.getElementById('app');
@@ -290,10 +322,9 @@ function renderClient(){
   <input id="txt" placeholder="Écrire un message..."><button class="btn-orange" onclick="sendMsg('client')">Envoyer</button><button class="btn-dark" onclick="sendVoice('client')">🎤 Message vocal</button></div>`;
 }
 async function clientQuick(t){
-  await refreshDB();
   let o=DB.orders.find(o=>o.code===currentCode); o.messages.push({from:'client', text:t, time:new Date().toLocaleTimeString()});
-  try{ await saveDB(); }catch(e){ alert(e.message); }
   renderClient();
+  saveDB().catch(()=>{});
 }
 init();
 </script></body></html>
